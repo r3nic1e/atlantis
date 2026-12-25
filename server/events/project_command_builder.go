@@ -551,16 +551,21 @@ func (p *DefaultProjectCommandBuilder) parseRepoCfg(ctx *command.Context, repoDi
 // shouldIgnoreTargetedDir checks whether a targeted -d command should be
 // silently skipped because the path matches autodiscover.ignore_paths. It only
 // applies when autodiscovery is active and the directory has no explicit project
-// config in the repo config file.
-func (p *DefaultProjectCommandBuilder) shouldIgnoreTargetedDir(ctx *command.Context, repoDir string, repoRelDir string) bool {
+// config in the repo config file. It also returns the parsed repo config, so
+// callers don't have to parse it again, or nil if there is none.
+func (p *DefaultProjectCommandBuilder) shouldIgnoreTargetedDir(ctx *command.Context, repoDir string, repoRelDir string) (bool, *valid.RepoCfg) {
 	if valid.ContainsDirGlobPattern(repoRelDir) {
-		return false
+		return false, nil
 	}
-	repoCfg, _, err := p.parseRepoCfg(ctx, repoDir)
+	repoCfg, hasRepoCfg, err := p.parseRepoCfg(ctx, repoDir)
 	if err != nil {
-		return false
+		return false, nil
 	}
-	return p.shouldIgnoreTargetedDirFromCfg(ctx, repoCfg, repoRelDir)
+	ignore := p.shouldIgnoreTargetedDirFromCfg(ctx, repoCfg, repoRelDir)
+	if !hasRepoCfg {
+		return ignore, nil
+	}
+	return ignore, &repoCfg
 }
 
 func (p *DefaultProjectCommandBuilder) ShouldIgnoreTargetedDir(ctx *command.Context, cmd *CommentCommand) bool {
@@ -1070,9 +1075,14 @@ func (p *DefaultProjectCommandBuilder) buildProjectPlanCommand(ctx *command.Cont
 		repoRelDir = cmd.RepoRelDir
 	}
 
-	if cmd.ProjectName == "" && cmd.RepoRelDir != "" && p.shouldIgnoreTargetedDir(ctx, defaultRepoDir, repoRelDir) {
-		ctx.Log.Debug("ignoring targeted plan for dir '%s' due to autodiscover.ignore_paths", repoRelDir)
-		return pcc, ErrIgnoredTargetedDir
+	var parsedRepoCfg *valid.RepoCfg
+	if cmd.ProjectName == "" && cmd.RepoRelDir != "" {
+		var ignore bool
+		ignore, parsedRepoCfg = p.shouldIgnoreTargetedDir(ctx, defaultRepoDir, repoRelDir)
+		if ignore {
+			ctx.Log.Debug("ignoring targeted plan for dir '%s' due to autodiscover.ignore_paths", repoRelDir)
+			return pcc, ErrIgnoredTargetedDir
+		}
 	}
 
 	var restrictedRegexProjects []valid.Project
@@ -1118,6 +1128,7 @@ func (p *DefaultProjectCommandBuilder) buildProjectPlanCommand(ctx *command.Cont
 			if err != nil {
 				return pcc, err
 			}
+			parsedRepoCfg = &repoConfig
 			exactAPIProjectIdentity := ctx.API && (cmd.RepoRelDir != "" || cmd.Workspace != "")
 			repoCfgProjects := repoConfig.FindProjectsByName(cmd.ProjectName)
 			if exactAPIProjectIdentity {
@@ -1172,12 +1183,15 @@ func (p *DefaultProjectCommandBuilder) buildProjectPlanCommand(ctx *command.Cont
 		ctx.API && cmd.RepoRelDir != "",
 		ctx.API && cmd.Workspace != "",
 		cmd.Verbose,
+		parsedRepoCfg,
 	)
 }
 
 // getCfg returns the atlantis.yaml config (if it exists) for this project. If
 // there is no config, then projectCfg and repoCfg will be nil.
-func (p *DefaultProjectCommandBuilder) getCfg(ctx *command.Context, projectName string, dir string, workspace string, repoDir string, filterProjectDir bool, filterProjectWorkspace bool) (projectsCfg []valid.Project, repoCfg *valid.RepoCfg, err error) {
+// If parsedRepoCfg is not nil it must be the config parsed from repoDir and is
+// used instead of parsing the file again.
+func (p *DefaultProjectCommandBuilder) getCfg(ctx *command.Context, projectName string, dir string, workspace string, repoDir string, filterProjectDir bool, filterProjectWorkspace bool, parsedRepoCfg *valid.RepoCfg) (projectsCfg []valid.Project, repoCfg *valid.RepoCfg, err error) {
 	repoCfgFile := p.GlobalCfg.RepoConfigFile(ctx.Pull.BaseRepo.ID())
 	hasRepoCfg, err := p.ParserValidator.HasRepoCfg(repoDir, repoCfgFile)
 	if err != nil {
@@ -1193,9 +1207,13 @@ func (p *DefaultProjectCommandBuilder) getCfg(ctx *command.Context, projectName 
 	}
 
 	var repoConfig valid.RepoCfg
-	repoConfig, err = p.ParserValidator.ParseRepoCfg(repoDir, p.GlobalCfg, ctx.Pull.BaseRepo.ID(), ctx.Pull.BaseBranch)
-	if err != nil {
-		return
+	if parsedRepoCfg != nil {
+		repoConfig = *parsedRepoCfg
+	} else {
+		repoConfig, err = p.ParserValidator.ParseRepoCfg(repoDir, p.GlobalCfg, ctx.Pull.BaseRepo.ID(), ctx.Pull.BaseBranch)
+		if err != nil {
+			return
+		}
 	}
 	repoCfg = &repoConfig
 
@@ -1350,9 +1368,15 @@ func (p *DefaultProjectCommandBuilder) buildAllProjectCommandsByPlan(ctx *comman
 	// .terragrunt-cache. Apply the same ignore_paths filtering here so
 	// apply doesn't pick up .tfplan files in paths that should be ignored
 	// (e.g. .terraform/modules/).
-	repoCfg, _, err := p.parseRepoCfg(ctx, defaultRepoDir)
+	repoCfg, hasRepoCfg, err := p.parseRepoCfg(ctx, defaultRepoDir)
 	if err != nil {
 		return nil, err
+	}
+	// Reuse the parsed config for every plan below. All plans are built from
+	// the default workspace's config, and parsing a large one is slow.
+	var parsedRepoCfg *valid.RepoCfg
+	if hasRepoCfg {
+		parsedRepoCfg = &repoCfg
 	}
 
 	// Filter out untracked plan files in paths matching autodiscover.ignore_paths,
@@ -1394,7 +1418,7 @@ func (p *DefaultProjectCommandBuilder) buildAllProjectCommandsByPlan(ctx *comman
 			return nil, err
 		}
 		defer unlockFn()
-		commentCmds, err := p.buildProjectCommandCtx(ctx, commentCmd.CommandName(), commentCmd.SubName, plan.ProjectName, commentCmd.Flags, defaultRepoDir, plan.RepoRelDir, plan.Workspace, false, false, commentCmd.Verbose)
+		commentCmds, err := p.buildProjectCommandCtx(ctx, commentCmd.CommandName(), commentCmd.SubName, plan.ProjectName, commentCmd.Flags, defaultRepoDir, plan.RepoRelDir, plan.Workspace, false, false, commentCmd.Verbose, parsedRepoCfg)
 		if err != nil {
 			return nil, fmt.Errorf("building command for dir '%s': %w", plan.RepoRelDir, err)
 		}
@@ -1677,9 +1701,14 @@ func (p *DefaultProjectCommandBuilder) buildProjectCommand(ctx *command.Context,
 		return projCtx, err
 	}
 
-	if cmd.ProjectName == "" && cmd.RepoRelDir != "" && p.shouldIgnoreTargetedDir(ctx, repoDir, repoRelDir) {
-		ctx.Log.Debug("ignoring targeted command for dir '%s' due to autodiscover.ignore_paths", repoRelDir)
-		return projCtx, ErrIgnoredTargetedDir
+	var parsedRepoCfg *valid.RepoCfg
+	if cmd.ProjectName == "" && cmd.RepoRelDir != "" {
+		var ignore bool
+		ignore, parsedRepoCfg = p.shouldIgnoreTargetedDir(ctx, repoDir, repoRelDir)
+		if ignore {
+			ctx.Log.Debug("ignoring targeted command for dir '%s' due to autodiscover.ignore_paths", repoRelDir)
+			return projCtx, ErrIgnoredTargetedDir
+		}
 	}
 
 	if !cmd.Name.IsInspection() {
@@ -1702,6 +1731,7 @@ func (p *DefaultProjectCommandBuilder) buildProjectCommand(ctx *command.Context,
 		ctx.API && cmd.RepoRelDir != "",
 		ctx.API && cmd.Workspace != "",
 		cmd.Verbose,
+		parsedRepoCfg,
 	)
 	if err != nil {
 		return projCtx, err
@@ -1764,7 +1794,7 @@ func (p *DefaultProjectCommandBuilder) setExpectedPlanHashes(ctx *command.Contex
 }
 
 // buildProjectCommandCtx builds a context for a single or several projects identified
-// by the parameters.
+// by the parameters. See getCfg for parsedRepoCfg.
 func (p *DefaultProjectCommandBuilder) buildProjectCommandCtx(ctx *command.Context,
 	cmd command.Name,
 	subCmd string,
@@ -1775,9 +1805,10 @@ func (p *DefaultProjectCommandBuilder) buildProjectCommandCtx(ctx *command.Conte
 	workspace string,
 	filterProjectDir bool,
 	filterProjectWorkspace bool,
-	verbose bool) ([]command.ProjectContext, error) {
+	verbose bool,
+	parsedRepoCfg *valid.RepoCfg) ([]command.ProjectContext, error) {
 
-	matchingProjects, repoCfgPtr, err := p.getCfg(ctx, projectName, repoRelDir, workspace, repoDir, filterProjectDir, filterProjectWorkspace)
+	matchingProjects, repoCfgPtr, err := p.getCfg(ctx, projectName, repoRelDir, workspace, repoDir, filterProjectDir, filterProjectWorkspace, parsedRepoCfg)
 	if err != nil {
 		return []command.ProjectContext{}, err
 	}

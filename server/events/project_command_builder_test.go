@@ -6448,3 +6448,274 @@ func TestBuildStateShowCommands_ConfiguredStagesWithoutPlans(t *testing.T) {
 		}
 	}
 }
+
+// configBreakingLocker makes the repo config invalid when a project lock is
+// taken, so a build only succeeds if it doesn't parse the config afterwards.
+type configBreakingLocker struct {
+	events.WorkingDirLocker
+	t       *testing.T
+	cfgPath string
+	locks   int
+}
+
+func (l *configBreakingLocker) TryLock(repoFullName string, pullNum int, workspace string, path string, projectName string, cmdName command.Name, metadata events.WorkingDirLockMetadata) (func(), error) {
+	l.locks++
+	Ok(l.t, os.WriteFile(l.cfgPath, []byte("invalid"), 0600))
+	return l.WorkingDirLocker.TryLock(repoFullName, pullNum, workspace, path, projectName, cmdName, metadata)
+}
+
+func newRepoCfgReuseBuilder(t *testing.T, workingDir events.WorkingDir, locker events.WorkingDirLocker, vcsClient *vcsmocks.MockClient, restrictFileList bool) *events.DefaultProjectCommandBuilder {
+	logger := logging.NewNoopLogger(t)
+	userConfig := defaultUserConfig
+	return events.NewProjectCommandBuilder(
+		false,
+		&config.ParserValidator{},
+		&events.DefaultProjectFinder{},
+		vcsClient,
+		workingDir,
+		locker,
+		valid.NewGlobalCfgFromArgs(valid.GlobalCfgArgs{AllowAllRepoSettings: true}),
+		&events.DefaultPendingPlanFinder{},
+		&events.CommentParser{ExecutableName: "atlantis"},
+		userConfig.SkipCloneNoChanges,
+		userConfig.EnableRegExpCmd,
+		userConfig.EnableAutoMerge,
+		userConfig.EnableParallelPlan,
+		userConfig.EnableParallelApply,
+		userConfig.AutoDetectModuleFiles,
+		userConfig.AutoplanFileList,
+		restrictFileList,
+		userConfig.DefaultTFDistribution,
+		userConfig.SilenceNoProjects,
+		userConfig.IncludeGitUntrackedFiles,
+		userConfig.AutoDiscoverMode,
+		metricstest.NewLoggingScope(t, logger, "atlantis"),
+		tfclientmocks.NewMockClient(),
+		&runtime.LocalPlanStore{},
+	)
+}
+
+// Commands for all pending plans must parse the default workspace's config once
+// for all plans, and build the same contexts as separate commands per project.
+func TestDefaultProjectCommandBuilder_AllPendingPlansParseRepoCfgOnce(t *testing.T) {
+	const atlantisYAML = `
+version: 3
+parallel_apply: true
+abort_on_execution_order_fail: true
+projects:
+- name: vpc
+  dir: vpc
+  workflow: custom
+  apply_requirements: [approved]
+  execution_order_group: 1
+- name: db
+  dir: db
+  depends_on: [vpc]
+  execution_order_group: 2
+  autoplan:
+    when_modified: ["*.tf", "../modules/**"]
+- name: vpc-staging
+  dir: vpc
+  workspace: staging
+  workflow: custom
+  execution_order_group: 3
+- name: db-staging
+  dir: db
+  workspace: staging
+  apply_requirements: [mergeable]
+  depends_on: [vpc-staging]
+  execution_order_group: 4
+workflows:
+  custom:
+    apply:
+      steps:
+      - run: echo custom
+      - apply
+`
+	// The config in other workspace clones must be ignored.
+	const stagingYAML = `
+version: 3
+projects:
+- name: other
+  dir: vpc
+  workspace: staging
+`
+	plans := []models.ProjectStatus{
+		{ProjectName: "vpc", RepoRelDir: "vpc", Workspace: "default", Status: models.PlannedPlanStatus},
+		{ProjectName: "db", RepoRelDir: "db", Workspace: "default", Status: models.PlannedPlanStatus},
+		{ProjectName: "vpc-staging", RepoRelDir: "vpc", Workspace: "staging", Status: models.PlannedPlanStatus},
+		{ProjectName: "db-staging", RepoRelDir: "db", Workspace: "staging", Status: models.PlannedPlanStatus},
+	}
+
+	type buildFunc func(events.ProjectCommandBuilder, *command.Context, *events.CommentCommand) ([]command.ProjectContext, error)
+	for cmdName, build := range map[command.Name]buildFunc{
+		command.Apply:           events.ProjectCommandBuilder.BuildApplyCommands,
+		command.ApprovePolicies: events.ProjectCommandBuilder.BuildApprovePoliciesCommands,
+		command.Version:         events.ProjectCommandBuilder.BuildVersionCommands,
+	} {
+		t.Run(cmdName.String(), func(t *testing.T) {
+			RegisterMockTestingT(t)
+			tmpDir := DirStructure(t, map[string]any{
+				"default": map[string]any{"atlantis.yaml": atlantisYAML, "vpc": map[string]any{}, "db": map[string]any{}},
+				"staging": map[string]any{"atlantis.yaml": stagingYAML, "vpc": map[string]any{}, "db": map[string]any{}},
+			})
+			workingDir := mocks.NewMockWorkingDir()
+			When(workingDir.GetPullDir(Any[models.Repo](), Any[models.PullRequest]())).ThenReturn(tmpDir, nil)
+			for _, workspace := range []string{"default", "staging"} {
+				repoDir := filepath.Join(tmpDir, workspace)
+				runCmd(t, repoDir, "git", "init")
+				When(workingDir.GetWorkingDir(Any[models.Repo](), Any[models.PullRequest](), Eq(workspace))).ThenReturn(repoDir, nil)
+			}
+			for _, plan := range plans {
+				planPath := filepath.Join(tmpDir, plan.Workspace, plan.RepoRelDir, runtime.GetPlanFilename(plan.Workspace, plan.ProjectName))
+				Ok(t, os.WriteFile(planPath, []byte(plan.ProjectName), 0600))
+			}
+
+			logger := logging.NewNoopLogger(t)
+			pull := models.PullRequest{HeadCommit: "abc123"}
+			ctx := &command.Context{
+				Log:        logger,
+				Scope:      metricstest.NewLoggingScope(t, logger, "atlantis"),
+				Pull:       pull,
+				PullStatus: &models.PullStatus{Pull: pull, Projects: plans},
+			}
+			normalize := func(projCtx command.ProjectContext) command.ProjectContext {
+				projCtx.JobID = ""
+				projCtx.Scope = nil
+				return projCtx
+			}
+
+			var expected []command.ProjectContext
+			for _, plan := range plans {
+				builder := newRepoCfgReuseBuilder(t, workingDir, events.NewDefaultWorkingDirLocker(), vcsmocks.NewMockClient(), false)
+				projCtxs, err := build(builder, ctx, &events.CommentCommand{Name: cmdName, ProjectName: plan.ProjectName})
+				Ok(t, err)
+				Equals(t, 1, len(projCtxs))
+				Equals(t, plan.ProjectName, projCtxs[0].ProjectName)
+				Equals(t, plan.Workspace, projCtxs[0].Workspace)
+				expected = append(expected, normalize(projCtxs[0]))
+			}
+
+			locker := &configBreakingLocker{
+				WorkingDirLocker: events.NewDefaultWorkingDirLocker(),
+				t:                t,
+				cfgPath:          filepath.Join(tmpDir, "default", "atlantis.yaml"),
+			}
+			builder := newRepoCfgReuseBuilder(t, workingDir, locker, vcsmocks.NewMockClient(), false)
+			actual, err := build(builder, ctx, &events.CommentCommand{Name: cmdName})
+			Ok(t, err)
+			Equals(t, len(plans), locker.locks)
+			Equals(t, len(expected), len(actual))
+			for i := range actual {
+				Equals(t, expected[i], normalize(actual[i]))
+			}
+			Equals(t, []string{"approved"}, actual[0].ApplyRequirements)
+			Equals(t, []string{"vpc"}, actual[1].DependsOn)
+			Equals(t, []string{"*.tf", "../modules/**"}, actual[1].AutoplanWhenModified)
+			Equals(t, []string{"mergeable"}, actual[3].ApplyRequirements)
+			if cmdName == command.Apply {
+				Equals(t, "echo custom", actual[0].Steps[0].RunCommand)
+				Equals(t, "echo custom", actual[2].Steps[0].RunCommand)
+				Equals(t, 1, len(actual[1].Steps))
+				Assert(t, actual[0].ExpectedPlanHash != actual[1].ExpectedPlanHash, "expected each plan to have its own hash")
+			}
+
+			// The config is not cached between commands.
+			_, err = build(builder, ctx, &events.CommentCommand{Name: cmdName})
+			ErrContains(t, "parsing atlantis.yaml: ", err)
+		})
+	}
+}
+
+func TestDefaultProjectCommandBuilder_AllPendingPlansWithoutRepoCfg(t *testing.T) {
+	RegisterMockTestingT(t)
+	tmpDir := DirStructure(t, map[string]any{
+		"default": map[string]any{"project1": map[string]any{"default.tfplan": nil}},
+		"staging": map[string]any{"project2": map[string]any{"staging.tfplan": nil}},
+	})
+	workingDir := mocks.NewMockWorkingDir()
+	When(workingDir.GetPullDir(Any[models.Repo](), Any[models.PullRequest]())).ThenReturn(tmpDir, nil)
+	When(workingDir.GetWorkingDir(Any[models.Repo](), Any[models.PullRequest](), Eq(events.DefaultWorkspace))).ThenReturn(filepath.Join(tmpDir, "default"), nil)
+	runCmd(t, filepath.Join(tmpDir, "default"), "git", "init")
+	runCmd(t, filepath.Join(tmpDir, "staging"), "git", "init")
+
+	logger := logging.NewNoopLogger(t)
+	pull := models.PullRequest{HeadCommit: "abc123"}
+	builder := newRepoCfgReuseBuilder(t, workingDir, events.NewDefaultWorkingDirLocker(), vcsmocks.NewMockClient(), false)
+	projCtxs, err := builder.BuildApplyCommands(&command.Context{
+		Log:   logger,
+		Scope: metricstest.NewLoggingScope(t, logger, "atlantis"),
+		Pull:  pull,
+		PullStatus: &models.PullStatus{Pull: pull, Projects: []models.ProjectStatus{
+			{RepoRelDir: "project1", Workspace: "default", Status: models.PlannedPlanStatus},
+			{RepoRelDir: "project2", Workspace: "staging", Status: models.PlannedPlanStatus},
+		}},
+	}, &events.CommentCommand{Name: command.Apply})
+	Ok(t, err)
+	Equals(t, 2, len(projCtxs))
+	for i, expected := range []struct{ dir, workspace string }{{"project1", "default"}, {"project2", "staging"}} {
+		Equals(t, expected.dir, projCtxs[i].RepoRelDir)
+		Equals(t, expected.workspace, projCtxs[i].Workspace)
+		Equals(t, "", projCtxs[i].ProjectName)
+		Equals(t, 0, projCtxs[i].RepoConfigVersion)
+	}
+}
+
+// Commands for one project must not parse the config again after they checked
+// autodiscover.ignore_paths or the modified files.
+func TestDefaultProjectCommandBuilder_TargetedCommandsParseRepoCfgOnce(t *testing.T) {
+	const atlantisYAML = `
+version: 3
+projects:
+- name: vpc
+  dir: vpc
+  workspace: staging
+  execution_order_group: 7
+`
+	cases := map[string]struct {
+		cmd              events.CommentCommand
+		restrictFileList bool
+	}{
+		"plan by dir":                           {cmd: events.CommentCommand{Name: command.Plan, RepoRelDir: "vpc", Workspace: "staging"}},
+		"plan by project with restricted files": {cmd: events.CommentCommand{Name: command.Plan, ProjectName: "vpc", Workspace: "staging"}, restrictFileList: true},
+		"apply by dir":                          {cmd: events.CommentCommand{Name: command.Apply, RepoRelDir: "vpc", Workspace: "staging"}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			RegisterMockTestingT(t)
+			repoDir := DirStructure(t, map[string]any{"atlantis.yaml": atlantisYAML, "vpc": map[string]any{"main.tf": nil}})
+			cfgPath := filepath.Join(repoDir, "atlantis.yaml")
+			workingDir := mocks.NewMockWorkingDir()
+			When(workingDir.GetWorkingDir(Any[models.Repo](), Any[models.PullRequest](), Any[string]())).ThenReturn(repoDir, nil)
+			// Plan clones the project's workspace after the first parse.
+			When(workingDir.Clone(Any[logging.SimpleLogging](), Any[models.Repo](), Any[models.PullRequest](), Eq("staging"))).Then(func([]Param) ReturnValues {
+				Ok(t, os.WriteFile(cfgPath, []byte("invalid"), 0600))
+				return ReturnValues{repoDir, nil}
+			})
+			vcsClient := vcsmocks.NewMockClient()
+			When(vcsClient.GetModifiedFiles(Any[logging.SimpleLogging](), Any[models.Repo](), Any[models.PullRequest]())).ThenReturn([]string{"vpc/main.tf"}, nil)
+
+			var locker events.WorkingDirLocker = events.NewDefaultWorkingDirLocker()
+			if c.cmd.Name == command.Apply {
+				locker = &configBreakingLocker{WorkingDirLocker: locker, t: t, cfgPath: cfgPath}
+			}
+			logger := logging.NewNoopLogger(t)
+			ctx := &command.Context{Log: logger, Scope: metricstest.NewLoggingScope(t, logger, "atlantis")}
+			builder := newRepoCfgReuseBuilder(t, workingDir, locker, vcsClient, c.restrictFileList)
+			build := builder.BuildPlanCommands
+			if c.cmd.Name == command.Apply {
+				build = builder.BuildApplyCommands
+			}
+
+			projCtxs, err := build(ctx, &c.cmd)
+			Ok(t, err)
+			Equals(t, 1, len(projCtxs))
+			Equals(t, "vpc", projCtxs[0].ProjectName)
+			Equals(t, 7, projCtxs[0].ExecutionOrderGroup)
+
+			// The config is now invalid, so the next command must report it.
+			_, err = build(ctx, &c.cmd)
+			ErrContains(t, "yaml: ", err)
+		})
+	}
+}
