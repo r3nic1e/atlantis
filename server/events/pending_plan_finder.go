@@ -140,7 +140,9 @@ func (p *DefaultPendingPlanFinder) findInGitWorkspaces(pullDir string) ([]Pendin
 
 		// Any generated plans should be untracked by git since Atlantis created
 		// them.
-		lsCmd := exec.Command("git", "ls-files", ".", "--others") // nolint: gosec
+		// Plans in .terragrunt-cache are ignored below. Excluding the dirs here
+		// keeps git from listing every file in them.
+		lsCmd := exec.Command("git", "ls-files", ".", "--others", "--exclude=.terragrunt-cache/") // nolint: gosec
 		lsCmd.Dir = repoDir
 		lsOut, err := lsCmd.CombinedOutput()
 		if err != nil {
