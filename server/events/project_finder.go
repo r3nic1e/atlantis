@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/runatlantis/atlantis/server/core/config/raw"
 	"github.com/runatlantis/atlantis/server/core/config/valid"
@@ -242,6 +243,8 @@ func (p *DefaultProjectFinder) DetermineProjectsViaConfig(log logging.SimpleLogg
 		}
 	}
 
+	candidatePaths := sortedCandidatePaths(modifiedFiles)
+
 	var projects []valid.Project
 	for _, project := range config.Projects {
 		log.Debug("checking if project at dir %q workspace %q was modified", project.Dir, project.Workspace)
@@ -269,7 +272,15 @@ func (p *DefaultProjectFinder) DetermineProjectsViaConfig(log logging.SimpleLogg
 			if exclusion {
 				wmRelPath = "!" + wmRelPath
 			}
+			// Compiling and evaluating patterns is expensive for large configs,
+			// so drop the ones that no modified file can match.
+			if !anyHasPrefix(candidatePaths, literalPatternPrefix(wmRelPath)) {
+				continue
+			}
 			whenModifiedRelToRepoRoot = append(whenModifiedRelToRepoRoot, wmRelPath)
+		}
+		if len(whenModifiedRelToRepoRoot) == 0 {
+			continue
 		}
 		pm, err := patternmatcher.New(whenModifiedRelToRepoRoot)
 		if err != nil {
@@ -308,6 +319,53 @@ func (p *DefaultProjectFinder) DetermineProjectsViaConfig(log logging.SimpleLogg
 		}
 	}
 	return projects, nil
+}
+
+// sortedCandidatePaths returns the modified files and their parent directories
+// in sorted order. The pattern matcher also tests a pattern against every
+// ancestor of a file, but each ancestor is a string prefix of the parent
+// directory, so listing the parent is enough for anyHasPrefix.
+func sortedCandidatePaths(modifiedFiles []string) []string {
+	paths := make([]string, 0, 2*len(modifiedFiles))
+	for _, file := range modifiedFiles {
+		paths = append(paths, file, filepath.Dir(file))
+	}
+	slices.Sort(paths)
+	return slices.Compact(paths)
+}
+
+// anyHasPrefix returns true if prefix is empty or if any of the sorted paths
+// starts with it.
+func anyHasPrefix(sortedPaths []string, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	i, _ := slices.BinarySearch(sortedPaths, prefix)
+	return i < len(sortedPaths) && strings.HasPrefix(sortedPaths[i], prefix)
+}
+
+// literalPatternPrefix returns a string that every path matched by pattern
+// starts with, or an empty string if it can't tell.
+func literalPatternPrefix(pattern string) string {
+	// Normalize the pattern the same way as patternmatcher.New.
+	pattern = filepath.Clean(strings.TrimSpace(pattern))
+	pattern = strings.TrimPrefix(pattern, "!")
+
+	// The matcher passes these characters to regexp unescaped. They can change
+	// the meaning of the text before them (a|b*, a{0}*) or make the pattern
+	// invalid, which the matcher has to report even if no file is near it.
+	if strings.ContainsAny(pattern, `[\{|^`) {
+		return ""
+	}
+	// Stop at non-ASCII characters too: the matcher decodes patterns as UTF-8,
+	// so invalid bytes and byte order marks don't match literally.
+	end := strings.IndexFunc(pattern, func(r rune) bool {
+		return r == '*' || r == '?' || r >= utf8.RuneSelf
+	})
+	if end == -1 {
+		return pattern
+	}
+	return pattern[:end]
 }
 
 // filterToFileList filters out files not included in the file list

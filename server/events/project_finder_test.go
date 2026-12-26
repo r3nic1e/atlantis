@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/moby/patternmatcher"
+
 	"github.com/runatlantis/atlantis/server/core/config/raw"
 	"github.com/runatlantis/atlantis/server/core/config/valid"
 	"github.com/runatlantis/atlantis/server/events"
@@ -728,6 +730,236 @@ func TestDefaultProjectFinder_DetermineProjectsViaConfig(t *testing.T) {
 				Equals(t, c.expProjPaths[i], proj.Dir)
 			}
 		})
+	}
+}
+
+func TestDefaultProjectFinder_DetermineProjectsViaConfig_Patterns(t *testing.T) {
+	project := func(dir string, whenModified ...string) valid.Project {
+		return valid.Project{Dir: dir, Autoplan: valid.Autoplan{Enabled: true, WhenModified: whenModified}}
+	}
+	inWorkspace := func(workspace string, p valid.Project) valid.Project {
+		p.Workspace = workspace
+		return p
+	}
+
+	cases := []struct {
+		description string
+		projects    []valid.Project
+		modified    []string
+		// exp lists the expected projects as dir:workspace.
+		exp []string
+	}{
+		{
+			description: "no patterns",
+			projects:    []valid.Project{project("a")},
+			modified:    []string{"a/main.tf"},
+		},
+		{
+			description: "empty pattern matches the whole project dir",
+			projects:    []valid.Project{project("a", ""), project("b", "")},
+			modified:    []string{"a/sub/file.txt"},
+			exp:         []string{"a:"},
+		},
+		{
+			description: "surrounding whitespace is ignored",
+			projects:    []valid.Project{project("a", " *.tf ")},
+			modified:    []string{"a/main.tf"},
+			exp:         []string{"a:"},
+		},
+		{
+			description: "sibling dir with the same name prefix",
+			projects:    []valid.Project{project("a", "**/*.tf"), project("ab", "**/*.tf")},
+			modified:    []string{"ab/main.tf"},
+			exp:         []string{"ab:"},
+		},
+		{
+			description: "nested project dirs",
+			projects:    []valid.Project{project("a", "*.tf"), project("a/b", "*.tf"), project("a/b/c", "../**/*.tf")},
+			modified:    []string{"a/b/main.tf"},
+			exp:         []string{"a/b:", "a/b/c:"},
+		},
+		{
+			description: "pattern matches a parent dir of the file",
+			projects:    []valid.Project{project("a", "../modules/vpc"), project("b", "../modules/v?c")},
+			modified:    []string{"modules/vpc/files/policy.json"},
+			exp:         []string{"a:", "b:"},
+		},
+		{
+			description: "pattern matches a parent dir of a file path that is not clean",
+			projects:    []valid.Project{project("a", "sub")},
+			modified:    []string{"./a/sub/main.tf"},
+			exp:         []string{"a:"},
+		},
+		{
+			description: "relative pattern outside the project dir",
+			projects:    []valid.Project{project("live/a", "../../modules/vpc/*.tf*"), project("live/b", "../../modules/rds/*.tf*")},
+			modified:    []string{"modules/vpc/main.tf"},
+			exp:         []string{"live/a:"},
+		},
+		{
+			description: "pattern escapes the repo root",
+			projects:    []valid.Project{project("a", "../../modules/*.tf")},
+			modified:    []string{"modules/main.tf"},
+		},
+		{
+			description: "recursive pattern from the repo root",
+			projects:    []valid.Project{project("a/b", "../../**/*.hcl")},
+			modified:    []string{"x/y/z.hcl"},
+			exp:         []string{"a/b:"},
+		},
+		{
+			description: "later pattern includes an excluded file again",
+			projects: []valid.Project{
+				inWorkspace("included-again", project("a", "*.tf", "!main.tf", "m*.tf")),
+				inWorkspace("excluded-last", project("a", "*.tf", "m*.tf", "!main.tf")),
+				inWorkspace("excluded-first", project("a", "!main.tf", "*.tf")),
+			},
+			modified: []string{"a/main.tf"},
+			exp:      []string{"a:included-again", "a:excluded-first"},
+		},
+		{
+			description: "exclusion outside the project dir",
+			projects:    []valid.Project{project("a", "../modules/**", "!../modules/docs/**")},
+			modified:    []string{"modules/docs/index.md"},
+		},
+		{
+			description: "same dir with several workspaces keeps config order",
+			projects: []valid.Project{
+				inWorkspace("staging", project("b", "*.tf", "*.tf")),
+				inWorkspace("production", project("b", "*.tf")),
+				inWorkspace("other", project("b", "*.hcl")),
+				inWorkspace("default", project("a", "../b/*.tf")),
+			},
+			modified: []string{"b/main.tf", "b/variables.tf"},
+			exp:      []string{"b:staging", "b:production", "a:default"},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.description, func(t *testing.T) {
+			pf := events.DefaultProjectFinder{}
+			projects, err := pf.DetermineProjectsViaConfig(logging.NewNoopLogger(t), c.modified, valid.RepoCfg{Projects: c.projects}, "", nil)
+			Ok(t, err)
+			var act []string
+			for _, p := range projects {
+				act = append(act, p.Dir+":"+p.Workspace)
+			}
+			Equals(t, c.exp, act)
+		})
+	}
+}
+
+// Patterns are dropped before matching if no modified file starts with their
+// literal prefix. That must not change the result for patterns that the matcher
+// doesn't treat literally.
+func TestDefaultProjectFinder_DetermineProjectsViaConfig_AgreesWithPatternMatcher(t *testing.T) {
+	patterns := []string{
+		"a/*.tf", "a/**", "a/**/b", "**/b", "a?c", "a", "a]*",
+		"a|b*", "x{0}b*", "a{1}*", "a{2,1}*", "^b*", "a.c*", "a+*", "(a)*", "$*",
+		"[ab]*", "[^a]*", "[z-a]*", `\b*`, `a\*`, `\Qb*`,
+		"é*", "\ufeffb*", "b\xff*", "b\ufffd*",
+	}
+	files := []string{
+		"a", "b", "bc", "abc", "a*", "a.c", "a+b", "a{1}b", "a]b", "(a)b", "$b", "^b", "a|b",
+		"a/b", "a/main.tf", "a/x/b", "./a/b", "a//b/c", "b/c", "é", "éb", "b\xff", "b\xffc", "\ufeffb",
+	}
+
+	for _, pattern := range patterns {
+		for _, whenModified := range [][]string{{pattern}, {pattern, "b*"}, {"**", "!" + pattern}} {
+			pm, err := patternmatcher.New(whenModified)
+			Ok(t, err)
+			for _, file := range files {
+				t.Run(fmt.Sprintf("%q %q", whenModified, file), func(t *testing.T) {
+					// A file that can't be matched because of an error doesn't count as modified.
+					exp, _ := pm.MatchesOrParentMatches(file)
+
+					cfg := valid.RepoCfg{Projects: []valid.Project{{Dir: ".", Autoplan: valid.Autoplan{WhenModified: whenModified}}}}
+					pf := events.DefaultProjectFinder{}
+					projects, err := pf.DetermineProjectsViaConfig(logging.NewNoopLogger(t), []string{file}, cfg, "", nil)
+					Ok(t, err)
+					Equals(t, exp, len(projects) == 1)
+				})
+			}
+		}
+	}
+}
+
+func TestDefaultProjectFinder_DetermineProjectsViaConfig_InvalidPattern(t *testing.T) {
+	cases := []struct {
+		description string
+		dir         string
+		pattern     string
+		expErr      string
+	}{
+		{
+			description: "unclosed character class",
+			dir:         "a",
+			pattern:     "[b",
+			expErr:      "matching modified files with patterns: [*.tf [b]: syntax error in pattern",
+		},
+		{
+			description: "exclusion without a pattern",
+			dir:         "",
+			pattern:     "!",
+			expErr:      "matching modified files with patterns: [*.tf !]: illegal exclusion pattern: \"!\"",
+		},
+	}
+
+	for _, c := range cases {
+		// The error must not depend on which files were modified.
+		for _, modified := range [][]string{nil, {"unrelated/file.txt"}} {
+			t.Run(fmt.Sprintf("%s %v", c.description, modified), func(t *testing.T) {
+				cfg := valid.RepoCfg{Projects: []valid.Project{
+					{Dir: "b", Autoplan: valid.Autoplan{WhenModified: []string{"*.tf"}}},
+					{Dir: c.dir, Autoplan: valid.Autoplan{WhenModified: []string{"*.tf", c.pattern}}},
+				}}
+				pf := events.DefaultProjectFinder{}
+				projects, err := pf.DetermineProjectsViaConfig(logging.NewNoopLogger(t), modified, cfg, "", nil)
+				ErrEquals(t, c.expErr, err)
+				Equals(t, 0, len(projects))
+			})
+		}
+	}
+}
+
+func BenchmarkDetermineProjectsViaConfig(b *testing.B) {
+	var cfg valid.RepoCfg
+	for i := range 500 {
+		whenModified := []string{"*.hcl", "*.tf*"}
+		for j := range 12 {
+			whenModified = append(whenModified, fmt.Sprintf("../../../../modules/module-%d/*.tf*", (i+j*7)%100))
+		}
+		cfg.Projects = append(cfg.Projects, valid.Project{
+			Dir:      fmt.Sprintf("aws/account-%d/region/unit-%d", i%10, i),
+			Autoplan: valid.Autoplan{Enabled: true, WhenModified: whenModified},
+		})
+	}
+	logger := logging.NewNoopLogger(b)
+
+	for _, numFiles := range []int{1, 100} {
+		var unrelated []string
+		for i := range numFiles {
+			unrelated = append(unrelated, fmt.Sprintf("docs/section-%d/page.md", i))
+		}
+		module := slices.Clone(unrelated)
+		module[numFiles-1] = "modules/module-1/main.tf"
+
+		for _, bm := range []struct {
+			description string
+			modified    []string
+		}{
+			{"no match", unrelated},
+			{"module modified", module},
+		} {
+			b.Run(fmt.Sprintf("%s/%d files", bm.description, numFiles), func(b *testing.B) {
+				b.ReportAllocs()
+				pf := events.DefaultProjectFinder{}
+				for b.Loop() {
+					_, err := pf.DetermineProjectsViaConfig(logger, bm.modified, cfg, "", nil)
+					Ok(b, err)
+				}
+			})
+		}
 	}
 }
 
